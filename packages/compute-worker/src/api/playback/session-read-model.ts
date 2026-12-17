@@ -32,6 +32,8 @@ export type PlaybackSegmentManifestRow = {
 export interface PlaybackSessionReadModel {
   readSession(sessionId: string): Promise<PlaybackSessionRow | null>;
   readPlanSegments(planObjectKey: string): Promise<Array<{ ordinal: number; text: string }> | null>;
+  /** Durations already loaded for the current cache epoch, without listing the document. */
+  cachedDurations?(session: PlaybackSessionRow): Promise<Map<number, number>>;
   readSegmentIndexRows(
     session: PlaybackSessionRow,
     options?: { minOrdinal?: number; limit?: number },
@@ -306,6 +308,14 @@ export function createPlaybackSessionReadModel(input: {
       return await playbackStorage?.sessions.getSession(sessionId) ?? null;
     },
     readPlanSegments,
+    async cachedDurations(session) {
+      const durations = new Map<number, number>();
+      const cache = getSidecarScope(session, await getScopeEpoch(session));
+      for (const [ordinal, row] of cache) {
+        if (row.durationMs && row.durationMs > 0) durations.set(ordinal, row.durationMs);
+      }
+      return durations;
+    },
     async readSegmentIndexRows(session, options) {
       return toManifestRows(await readIndexSidecars(session, options));
     },

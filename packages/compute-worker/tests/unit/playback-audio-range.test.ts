@@ -212,3 +212,58 @@ test('serves real audio that runs longer than the text estimate without cutting 
     await app.close();
   }
 });
+
+test.each([
+  { text: '雨停了，巷口的灯还亮着，许棠把最后一碗馄饨端上桌，隔着热气朝门口笑了笑，轻声说：“别急，今天的小店，还没打烊。”', durationMs: 11_800, mode: 'pending' },
+  { text: '慢。', durationMs: 5_000, mode: 'cold' },
+  { text: '等。', durationMs: 5_000, mode: 'warm' },
+])('preserves the last audio frame on a Chinese suffix ($mode)', async ({ text, durationMs, mode }) => {
+  const app = Fastify();
+  const session = {
+    sessionId: 'chinese-tail', userId: 'user', storageUserId: 'user', documentId: 'doc',
+    status: 'running', expiresAt: Date.now() + 60_000, generationStartOrdinal: 0,
+    cursorOrdinal: 1, planObjectKey: 'plan.json', settingsJson: { providerType: 'fish-audio', nativeSpeed: 1 },
+  };
+  // At 128 kbps the probed millisecond duration can round down by up to 15 bytes.
+  const audio = Buffer.alloc(durationMs * 16 + 15, 0xab);
+  audio.write('tail', audio.length - 4);
+  const plan = [{ ordinal: 0, text: 'Skip this section.' }, { ordinal: 1, text }];
+  const lead = Buffer.alloc(mode === 'warm' ? 16_000 : 0, 0xcd);
+  if (lead.length) plan.push({ ordinal: 2, text });
+  const end = plan.length - 1;
+  const state = { status: 'completed', ordinal: end, audioKey: 'audio.mp3', durationMs };
+  const intro = { ...state, ordinal: 1, audioKey: 'intro.mp3', durationMs: 1000 };
+  let pending = mode === 'pending';
+  const readSegmentState = async (_session: unknown, ordinal: number) => {
+    if (!pending) return ordinal === end ? state : intro;
+    pending = false;
+    return { status: 'pending', ordinal };
+  };
+  registerPlaybackAudioRoutes({
+    app, storage: { readObject: async (key: string) => Uint8Array.from(key === intro.audioKey ? lead : audio).buffer },
+    markActivity: vi.fn(),
+  } as never, {
+    readSession: async () => session,
+    readPlanSegments: async () => plan,
+    cachedDurations: async () => lead.length ? new Map([[1, 1000], [end, durationMs]]) : new Map(),
+    readSegmentState, readSegmentIndexRows: async () => [state],
+  } as unknown as PlaybackSessionReadModel, { updateCursor: async () => undefined } as never);
+  try {
+    const token = createTtsPlaybackToken({ ...session, exp: session.expiresAt }, process.env.TTS_PLAYBACK_TOKEN_SECRET!);
+    const url = `/v1/tts-playback/sessions/${session.sessionId}/audio?token=${token}&fromOrdinal=1`;
+    const full = await app.inject({ method: 'GET', url });
+    expect(full.statusCode).toBe(200);
+    const total = full.rawPayload.length;
+    expect(Number(full.headers['content-length'])).toBe(total);
+    const expected = Buffer.concat([lead, audio]);
+    expect(total).toBeGreaterThanOrEqual(expected.length);
+    expect(full.rawPayload.subarray(0, expected.length).equals(expected)).toBe(true);
+    const probe = await app.inject({ method: 'GET', url, headers: { range: 'bytes=0-1' } });
+    expect(probe.headers['content-range']).toBe(`bytes 0-1/${total}`);
+    const start = expected.length - 4;
+    const tail = await app.inject({ method: 'GET', url, headers: { range: `bytes=${start}-${start + 3}` } });
+    expect(tail.statusCode).toBe(206);
+    expect(tail.headers['content-range']).toBe(`bytes ${start}-${start + 3}/${total}`);
+    expect(tail.rawPayload.toString()).toBe('tail');
+  } finally { await app.close(); }
+});

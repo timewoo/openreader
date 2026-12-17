@@ -136,8 +136,11 @@ describe('playback session read model', () => {
     const fixture = createFixture();
     fixture.sidecars.set(0, completedSidecar(0, 0));
     await expect(fixture.model.readSegmentState(session, 0)).resolves.toMatchObject({ status: 'completed' });
+    await expect(fixture.model.cachedDurations?.(session)).resolves.toEqual(new Map([[0, 1200]]));
 
     fixture.setEpoch(1);
+    await expect(fixture.model.cachedDurations?.(session)).resolves.toEqual(new Map());
+    expect(fixture.listSegmentOrdinals).not.toHaveBeenCalled();
     await expect(fixture.model.readSegmentState(session, 0)).resolves.toEqual({ status: 'pending', ordinal: 0 });
     expect(fixture.readSegmentMetadata).toHaveBeenCalledTimes(2);
   });

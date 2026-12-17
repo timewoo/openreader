@@ -13,6 +13,7 @@ import { requireEnv } from '../../../infrastructure/config';
 import { generationFloorForCursor } from '../../../playback/generation-window';
 import {
   buildByteLayout,
+  bytesForDurationMs,
   locateByte,
   parseRangeHeader,
   resolvePlaybackStreamStartOrdinal,
@@ -29,11 +30,10 @@ import {
 import { apiErrorResponseSchema, jsonSchema } from '../../schemas';
 
 const errorResponseSchema = jsonSchema(apiErrorResponseSchema);
-// Expressive or slow voices can speak far past the text estimate, and real audio
-// that overruns the advertised length would be cut off. The advertised length is
-// therefore a deterministic upper bound; the client ends playback at the last
-// generated segment's exact end rather than playing the trailing pad.
+// The client stops at the final measured end. Keep enough room in the HTTP
+// stream for speech that runs longer than the timeline's initial estimate.
 const ADVERTISED_LENGTH_HEADROOM = 2;
+const HAN_CHARACTER_WEIGHT = 3;
 
 function stripId3Tag(bytes: Buffer): Buffer {
   if (bytes.length < 10 || bytes.subarray(0, 3).toString('ascii') !== 'ID3') return bytes;
@@ -125,10 +125,9 @@ export function registerPlaybackAudioRoutes(
 
     const startedAt = Date.now();
 
-    // Content-Length is a deterministic plan upper bound, independent of cache size.
-    // A direct start needs no duration catalogue. For a nonzero byte range, read
-    // only the prefix needed to locate that byte; the body checks each source as
-    // it streams. Far-away cached chapters never gate a direct/suffix start.
+    // Direct starts use the timeline's warm durations, never a remote catalogue.
+    // For a nonzero byte range, read only the prefix needed to locate that
+    // byte. Far-away cached chapters never gate a direct or suffix start.
     type Layout = { totalBytes: number; slots: ReturnType<typeof buildByteLayout>['slots'] };
     type Resolved =
       | { kind: 'ok'; total: number; mapLayout: Layout }
@@ -174,39 +173,59 @@ export function registerPlaybackAudioRoutes(
                 ? (frames: number) => cumulativeCbrFrameBytes(silenceFrameLengths, frames)
                 : undefined,
             };
-            const totalSlots: PlanSlotInput[] = planSegments.map((segment) => ({
+            const completed = await readModel.cachedDurations?.(session) ?? new Map<number, number>();
+            const suffix = planSegments.filter((segment) => segment.ordinal >= startOrdinal);
+            // A cold one-segment stream can check the only sidecar it will need.
+            if (suffix.length === 1 && !completed.has(startOrdinal)) {
+              const state = await readModel.readSegmentState(session, startOrdinal);
+              if (state.status === 'completed' && state.durationMs > 0) completed.set(startOrdinal, state.durationMs);
+            }
+            const upperRate = estimateRate * ADVERTISED_LENGTH_HEADROOM;
+            const totalSlots: PlanSlotInput[] = suffix.map((segment) => ({
               ordinal: segment.ordinal,
               text: segment.text,
-              durationMs: null, // pure estimate → stable Content-Length across requests
-              addedPauseMs: pauseEstimate(segment.text, true),
+              durationMs: null,
+              // Reserve more time per Han syllable only in the HTTP ceiling.
+              addedPauseMs: pauseEstimate(segment.text, true)
+                + (segment.text.match(/\p{Script=Han}/gu)?.length ?? 0) * (HAN_CHARACTER_WEIGHT - 1) * upperRate,
             }));
-            const total = buildByteLayout(
-              totalSlots, startOrdinal, estimateRate * ADVERTISED_LENGTH_HEADROOM, layoutOptions,
-            ).totalBytes;
+            // Keep the same ceiling as pending segments become ready unless a
+            // measured clip actually needs more. Allow one frame for probe rounding.
+            const budget = buildByteLayout(totalSlots, startOrdinal, upperRate, layoutOptions);
+            const total = budget.slots.reduce((sum, slot) => {
+              const ms = completed.get(slot.ordinal);
+              return sum + Math.max(slot.byteLength, ms ? bytesForDurationMs(ms + MP3_FRAME_DURATION_MS) : 0);
+            }, 0);
             const rawRange = request.headers.range;
             const range = parseRangeHeader(Array.isArray(rawRange) ? rawRange[0] : rawRange, total);
             const rangeStart = range && typeof range === 'object' ? range.start : 0;
-            const completed = new Map<number, number>();
             if (rangeStart > 0) {
-              const suffix = planSegments.filter((segment) => segment.ordinal >= startOrdinal);
               let prefixBytes = 0;
               for (let index = 0; index < suffix.length && prefixBytes <= rangeStart; index += 32) {
                 if (closed) return { kind: 'error', code: 409, message: 'Client disconnected' };
                 const batch = suffix.slice(index, index + 32);
-                const rows = await readModel.readSegmentIndexRows(session, {
-                  minOrdinal: batch[0].ordinal, limit: batch.length,
-                });
-                for (const row of rows) completed.set(row.ordinal, row.durationMs);
+                if (!batch.every((segment) => completed.has(segment.ordinal))) {
+                  const rows = await readModel.readSegmentIndexRows(session, {
+                    minOrdinal: batch[0].ordinal, limit: batch.length,
+                  });
+                  for (const row of rows) completed.set(row.ordinal, row.durationMs);
+                }
                 prefixBytes += buildByteLayout(batch.map((segment) => ({
                   ...segment, durationMs: completed.get(segment.ordinal) ?? null,
                   addedPauseMs: pauseEstimate(segment.text),
                 })), startOrdinal, estimateRate, layoutOptions).totalBytes;
               }
             }
-            const mapLayout = buildByteLayout(planSegments.map((segment) => ({
+            const mapLayout = buildByteLayout(suffix.map((segment) => ({
               ...segment, durationMs: completed.get(segment.ordinal) ?? null,
               addedPauseMs: pauseEstimate(segment.text),
             })), startOrdinal, estimateRate, layoutOptions);
+            // A byte range may begin in the final partially measured millisecond.
+            const last = mapLayout.slots.at(-1);
+            if (last?.generated) {
+              last.byteLength += bytesForDurationMs(MP3_FRAME_DURATION_MS);
+              mapLayout.totalBytes = last.startByte + last.byteLength;
+            }
             app.log.info({ sessionId, fromOrdinal: startOrdinal, rangeStart,
               durationMs: Date.now() - startedAt, durationReads: completed.size,
             }, 'tts.playback.audio.layout_ready');
